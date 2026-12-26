@@ -248,7 +248,7 @@ inline void start(const std::wstring& url, const std::wstring& folder, int playl
         return;
     }
 
-    const std::wstring output = folder + L"\\Online";
+    const std::wstring output = playlistLimit > 0 ? folder : folder + L"\\Online";
     const auto attributes = GetFileAttributesW(folder.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_DIRECTORY)) {
         message = "Open or create the Music Folder first.";
@@ -264,7 +264,7 @@ inline void start(const std::wstring& url, const std::wstring& folder, int playl
              std::wstring(L"--extract-audio"), std::wstring(L"--audio-format"), std::wstring(L"mp3"),
              std::wstring(L"--embed-metadata"), std::wstring(L"--max-filesize"), std::wstring(L"100M"),
              std::wstring(L"--ffmpeg-location"), ffmpeg, std::wstring(L"--paths"), output,
-             std::wstring(L"--output"), std::wstring(L"%(title).100B [%(id)s].%(ext)s")})
+             std::wstring(L"--output"), playlistLimit > 0 ? std::wstring(L"%(playlist_title).100B\\%(title).100B [%(id)s].%(ext)s") : std::wstring(L"%(title).100B [%(id)s].%(ext)s")})
         argument(command, value);
     if (playlistLimit > 0) {
         argument(command, L"--yes-playlist");

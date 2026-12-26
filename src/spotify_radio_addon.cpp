@@ -245,6 +245,9 @@ struct HitState {
 bool g_similar = true, g_skipTalk = true;
 std::vector<std::wstring> g_past;        // searches, newest first
 bool g_pastRead = false;
+struct SavedLink { std::wstring url; bool playlist = false; };
+std::vector<SavedLink> g_savedLinks;
+bool g_savedLinksRead = false;
 double g_headsetAt = 0;
 bool g_headphonesKeep = true;      // Persistent Headphones
 bool g_headphonesStopped = false;  // you stopped the music on the phone, or moved it to the boombox: they may come off
@@ -2830,6 +2833,36 @@ std::wstring playingVideo() {
     return youtube::goodId(id) ? id : std::wstring{};
 }
 std::wstring pastFile() { return g_libraryData + L"\\searches.txt"; }
+std::wstring playlistsFile() { return online_import::addonFolder() + L"ViceWaveLinks.ini"; }
+void readSavedLinks() {
+    if (g_savedLinksRead) return;
+    g_savedLinksRead = true;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, playlistsFile().c_str(), L"rb") || !f) return;
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        std::string s = line;
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        const bool list = s.rfind("playlist=", 0) == 0;
+        if (!list && s.rfind("song=", 0) != 0) continue;
+        const auto url = song_info::toWide(s.substr(list ? 9 : 5));
+        if (online_import::supportedUrl(url) && std::none_of(g_savedLinks.begin(), g_savedLinks.end(), [&](const SavedLink& x) { return x.url == url; })) {
+            g_savedLinks.push_back({url, list});
+            downloads::add(url, list);
+        }
+    }
+    fclose(f);
+}
+void saveLink(const std::wstring& url, bool playlist) {
+    readSavedLinks();
+    if (std::any_of(g_savedLinks.begin(), g_savedLinks.end(), [&](const SavedLink& x) { return x.url == url; })) return;
+    g_savedLinks.push_back({url, playlist});
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, playlistsFile().c_str(), L"ab") == 0 && f) {
+        fprintf(f, "%s=%s\n", playlist ? "playlist" : "song", song_info::toUtf8(url).c_str());
+        fclose(f);
+    }
+}
 void readPast() {
     if (g_pastRead || g_libraryData.empty()) return;
     g_pastRead = true;
@@ -2915,6 +2948,7 @@ void fillSearch(phone_ui::Model& m) {
     }
 }
 phone_ui::Model phoneModel() {
+    readSavedLinks();
     phone_ui::Model m;
     const auto& st = g_st;
     m.enabled = g_enabled;
@@ -2940,13 +2974,14 @@ phone_ui::Model phoneModel() {
     m.onlineLyrics = g_onlineLyrics && net::allowed();
     m.notice = g_clock < g_pasteUntil ? g_pasteNotice : L"";
     m.playlistLimit = g_playlistLimit;
+    for (const auto& link : g_savedLinks) m.savedLinks.push_back({link.url, link.playlist});
     fillSettings(m);
     for (const auto& d : downloads::items) {
         using S = phone_ui::Download::State;
         const std::wstring part = d.of > 0 ? std::to_wstring(d.at) + L" of " + std::to_wstring(d.of) : L"";
         std::wstring title = !d.title.empty() ? d.title : d.playlist ? L"YouTube playlist" : L"YouTube link";
         m.downloads.push_back({d.id, std::move(title), d.note, L"", d.state == downloads::State::Waiting ? S::Waiting :
-            d.state == downloads::State::Running ? S::Running : d.state == downloads::State::Done ? S::Done : S::Failed, d.percent});
+            d.state == downloads::State::Running ? S::Running : d.state == downloads::State::Done ? S::Done : S::Failed, d.startOnPress, d.percent});
         m.downloads.back().part = part;
     }
     for (const auto& a : spatial::runningApps()) m.apps.push_back({a.exe, a.label, a.path, a.active});
@@ -2964,7 +2999,7 @@ phone_ui::Model phoneModel() {
             g_hit.library.clear();
             auto out = std::make_shared<std::vector<phone_ui::Song>>();
             out->reserve(now->size());
-            for (const auto& s : *now) out->push_back({s.id, wide(s.title.c_str()), wide(s.artist.c_str()), wide(s.album.c_str()), s.cover, s.seconds});
+            for (const auto& s : *now) out->push_back({s.id, wide(s.title.c_str()), wide(s.artist.c_str()), wide(s.album.c_str()), s.cover, s.folder, s.seconds});
             listed = now;
             songs = std::move(out);
         }
@@ -3035,7 +3070,9 @@ void pasteLink(bool whole) {
     if (!online_import::supportedUrl(link)) { say(L"That isn't a YouTube or Spotify link"); return; }
     if (g_libraryFolder.empty()) { say(L"Pick a music folder first: Apps, Settings, Music"); return; }
     if (whole && !downloads::hasPlaylist(link)) { say(L"That link has no playlist in it"); return; }
-    say(!downloads::add(link, whole) ? L"That one is already on its way" : whole || downloads::playlistLink(link) ? L"Playlist added" :
+    const bool playlist = whole || downloads::playlistLink(link);
+    saveLink(link, playlist);
+    say(!downloads::add(link, playlist) ? L"That one is already on its way" : playlist ? L"Playlist saved and ready in Library and Downloads" :
         downloads::hasPlaylist(link) ? L"Added one song. All of it: Paste playlist" : L"Added");
     g_downloadsAt = 0;
 }
@@ -3317,7 +3354,28 @@ void phoneAction(const phone_ui::Action& action) {
             savePast();
             return;
         case Act::ForgetPast: g_past.clear(); savePast(); return;
-        case Act::OpenPage: youtube::open(action.exe); return;
+        case Act::OpenPage: {
+            std::wstring id = action.exe;
+            const auto list = id.find(L"list=");
+            if (list != std::wstring::npos) id = L"VL" + id.substr(list + 5);
+            youtube::open(id);
+            return;
+        }
+        case Act::PlayDirect: {
+            const auto link = action.exe;
+            std::wstring id;
+            const auto v = link.find(L"v=");
+            if (v != std::wstring::npos) id = link.substr(v + 2, 11);
+            else { const auto slash = link.find(L"youtu.be/"); if (slash != std::wstring::npos) id = link.substr(slash + 9, 11); }
+            if (youtube::goodId(id)) {
+                youtube::Hit h; h.id = id; h.art = id;
+                song_info::Known known;
+                if (song_info::lookUp(id, known)) { h.title = song_info::toWide(known.title); h.artist = song_info::toWide(known.author); }
+                if (h.title.empty()) h.title = L"YouTube video";
+                playList({std::move(h)}, 0, L"Online");
+            }
+            return;
+        }
         case Act::PlayPage: playHit({}, action.exe); break;
         case Act::SavePage:
             if (const auto p = youtube::page(action.exe); p && !p->playlist.empty() && net::allowed() && !g_libraryFolder.empty()) {

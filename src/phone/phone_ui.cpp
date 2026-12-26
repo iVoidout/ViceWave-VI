@@ -108,6 +108,7 @@ void replaceRows(List& list, Rows rows) {
 }
 
 // ---- library lists -----------------------------------------------------------------------------------------------------
+Rows playlistRows(const Model& m);
 Rows rootRows(const Model& m) {
     std::vector<Row> rows;
     rows.push_back(plain(Kind::Search, L"Search YouTube", L"Play any song right here"));
@@ -118,22 +119,31 @@ Rows rootRows(const Model& m) {
         return share(std::move(rows));
     }
     if (!m.songs || m.songs->empty()) {
-        rows.push_back(m.scanning ? note(L"Reading your music...", L"Songs show up here in a moment.")
-                                  : note(L"The music folder is empty", L"Add MP3, FLAC, WAV, OGG or M4A files to it."));
+        rows.push_back(m.scanning ? note(L"Reading your music...", L"Playlists show up here in a moment.")
+                                  : note(L"The music folder is empty", L"Add music files or import a YouTube playlist."));
         return share(std::move(rows));
     }
-    std::set<std::wstring> artists, albums;
-    for (const auto& s : *m.songs) {
-        if (!s.artist.empty()) artists.insert(folded(s.artist));
-        if (!s.album.empty()) albums.insert(folded(s.album));
+    std::vector<int> all;
+    all.reserve(m.songs->size());
+    for (const auto& s : *m.songs) all.push_back(s.id);
+    Row every = plain(Kind::Playlist, L"All Songs", counted(all.size(), L"song", L"songs"));
+    every.songs = std::make_shared<const std::vector<int>>(std::move(all));
+    rows.push_back(std::move(every));
+    const Rows playlists = playlistRows(m);
+    rows.insert(rows.end(), playlists->begin(), playlists->end());
+    std::vector<Link> online;
+    for (const auto& saved : m.savedLinks) {
+        if (!saved.playlist) { online.push_back(saved); continue; }
+        Row r = plain(Kind::SavedLink, L"YouTube playlist", L"Open playlist");
+        r.video = saved.url;
+        r.what = Hit::What::Playlist;
+        rows.push_back(std::move(r));
     }
-    rows.push_back(plain(Kind::ShuffleAll, L"Shuffle all", counted(m.songs->size(), L"song", L"songs")));
-    if (!artists.empty()) rows.push_back(plain(Kind::Artists, L"Artists", std::to_wstring(artists.size())));
-    if (!albums.empty()) rows.push_back(plain(Kind::Albums, L"Albums", std::to_wstring(albums.size())));
-    rows.push_back(head(L"Songs"));
-    const size_t from = rows.size();
-    for (const auto& s : *m.songs) rows.push_back(songRow(s));
-    std::sort(rows.begin() + from, rows.end(), [](const Row& a, const Row& b) { return before(a.title, b.title); });
+    if (!online.empty()) {
+        Row r = plain(Kind::Playlist, L"Online", counted(online.size(), L"song", L"songs"));
+        r.links = std::make_shared<const std::vector<Link>>(std::move(online));
+        rows.push_back(std::move(r));
+    }
     return share(std::move(rows));
 }
 Rows groupRows(const Model& m, bool albums) {
@@ -153,6 +163,26 @@ Rows groupRows(const Model& m, bool albums) {
         const auto n = counted(g.songs.size(), L"song", L"songs");
         Row r = plain(albums ? Kind::Album : Kind::Artist, g.title,
             albums && !g.artist.empty() ? (g.many ? L"Various artists" : g.artist) + L"  " + n : n);
+        r.cover = g.cover;
+        r.songs = std::make_shared<const std::vector<int>>(std::move(g.songs));
+        rows.push_back(std::move(r));
+    }
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return before(a.title, b.title); });
+    return share(std::move(rows));
+}
+Rows playlistRows(const Model& m) {
+    struct Group { std::wstring title, cover; std::vector<int> songs; };
+    std::map<std::wstring, Group> groups;
+    if (m.songs) for (const auto& s : *m.songs) {
+        if (s.folder.empty()) continue;
+        auto& g = groups[folded(s.folder)];
+        if (g.title.empty()) g.title = s.folder;
+        if (g.cover.empty()) g.cover = s.cover;
+        g.songs.push_back(s.id);
+    }
+    std::vector<Row> rows;
+    for (auto& [key, g] : groups) {
+        Row r = plain(Kind::Playlist, g.title, counted(g.songs.size(), L"song", L"songs"));
         r.cover = g.cover;
         r.songs = std::make_shared<const std::vector<int>>(std::move(g.songs));
         rows.push_back(std::move(r));
@@ -254,7 +284,7 @@ Rows downloadRows(const Model& m) {
     rows.push_back(head(L"Downloads"));
     for (const auto& d : m.downloads) {
         using S = Download::State;
-        Row r = plain(Kind::Download, d.title, d.state == S::Waiting ? L"Waiting" : d.state == S::Done ? (d.note.empty() ? L"In your library" : d.note) :
+        Row r = plain(Kind::Download, d.title, d.state == S::Waiting ? (d.ready ? L"Ready to start" : L"Waiting") : d.state == S::Done ? (d.note.empty() ? L"In your library" : d.note) :
             d.state == S::Failed ? (d.note.empty() ? L"Didn't work" : d.note) : d.percent < 0 ? L"Starting" :
             d.part + (d.part.empty() ? L"" : L"  ") + (d.percent >= 100 ? L"Making the MP3" : std::to_wstring(d.percent) + L"%"));
         r.id = d.id;
@@ -499,6 +529,19 @@ private:
         DWRITE_TEXT_METRICS m{};
         if (FAILED(write->CreateTextLayout(s.c_str(), UINT32(s.size()), f.Get(), 4000, 100, &layout)) || FAILED(layout->GetMetrics(&m))) return 0;
         return m.widthIncludingTrailingWhitespace;
+    }
+    void scrollLine(const std::wstring& s, const ComPtr<IDWriteTextFormat>& f, float x, float y, float w, float h, D2D1_COLOR_F c) {
+        if (s.empty() || w <= 0) return;
+        if (widthOf(s, f) <= w) { text(s, f, x, y, w, h, c); return; }
+        size_t from = static_cast<size_t>(last * 5.0) % (s.size() + 8);
+        std::wstring shown;
+        for (size_t i = 0; shown.size() < s.size() && widthOf(shown, f) < w - 24; ++i) {
+            const size_t at = from + i;
+            const wchar_t ch = at < s.size() ? s[at] : L' ';
+            shown.push_back(ch);
+        }
+        moving = true;
+        text(shown, f, x, y, w, h, c);
     }
     void glyph(wchar_t c, const ComPtr<IDWriteTextFormat>& f, float cx, float cy, D2D1_COLOR_F color) {
         text(std::wstring(1, c), f, cx - 40, cy - 40, 80, 80, color, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -859,6 +902,7 @@ private:
             case Kind::PlayAll: sign = kPlay; break;
             case Kind::Artists: sign = kPeople; break;
             case Kind::Albums: sign = kDisc; break;
+            case Kind::Playlists: sign = kList; break;
             case Kind::Local: sign = kFolder; break;
             case Kind::Any: sign = kVolume; break;
             case Kind::Downloads: sign = kLink; break;
@@ -896,11 +940,11 @@ private:
             else glyph(kApps, icon26, x + s / 2, cy, rgb(kDim));
         } else {
             cover(r.cover, r.kind == Kind::Song ? r.sub : r.title, x, y + 12, s, person ? s / 2 : 8, 120,
-                person ? kPeople : r.kind == Kind::Album || (web && r.what == Hit::What::Album) ? kDisc : web && r.what == Hit::What::Playlist ? kList : kNote);
+                person ? kPeople : r.kind == Kind::Album || (web && r.what == Hit::What::Album) ? kDisc : r.kind == Kind::Playlist || (web && r.what == Hit::What::Playlist) ? kList : kNote);
         }
         float right = kW - 34;
         const bool source = r.kind == Kind::App || r.kind == Kind::Local || r.kind == Kind::Any;
-        const bool opens = (web && r.what != Hit::What::Song) || r.kind == Kind::Artists || r.kind == Kind::Albums || r.kind == Kind::Artist || r.kind == Kind::Album || r.kind == Kind::Downloads || r.kind == Kind::Search ||
+        const bool opens = (web && r.what != Hit::What::Song) || r.kind == Kind::Artists || r.kind == Kind::Albums || r.kind == Kind::Playlists || r.kind == Kind::Artist || r.kind == Kind::Album || r.kind == Kind::Playlist || r.kind == Kind::Downloads || r.kind == Kind::Search ||
             r.kind == Kind::Settings || r.kind == Kind::Page || r.kind == Kind::Folder || r.kind == Kind::PickFolder;
         if (opens) { glyph(kChevron, icon26, right - 8, cy, rgb(kDim)); right -= 32; }
         if (source && r.on) { glyph(kCheck, icon26, right - 10, cy, rgb(accent)); right -= 38; }
@@ -909,7 +953,7 @@ private:
         const std::wstring under = r.kind == Kind::Downloads ? linkLine(m) : r.sub;
         if (here && d && d->state != Download::State::Done) {   // what A does to it
             const bool again = d->state == Download::State::Failed;
-            text(again ? L"Retry" : L"Stop", small19, right - 60, y, 60, kRowH, rgb(accent), DWRITE_TEXT_ALIGNMENT_TRAILING);
+            text(d->ready ? L"Start" : again ? L"Retry" : L"Stop", small19, right - 60, y, 60, kRowH, rgb(accent), DWRITE_TEXT_ALIGNMENT_TRAILING);
             right -= 70;
         }
         if (here && web && !opens && r.video != m.hitLoading) {
@@ -923,7 +967,9 @@ private:
             text(r.title, bold26, tx, y + 9, right - tx, 34, now ? rgb(accent) : rgb(kText));
             const bool loud = r.kind == Kind::App && r.id == 1;
             if (loud) box(tx, y + 53, 8, 8, 4, rgb(accent));
-            text(under, small19, tx + (loud ? 16 : 0), y + 43, right - tx - (loud ? 16 : 0), 28, rgb(kDim));
+            if (d && d->state == Download::State::Failed)
+                scrollLine(under, small19, tx + (loud ? 16 : 0), y + 43, right - tx - (loud ? 16 : 0), 28, rgb(kDim));
+            else text(under, small19, tx + (loud ? 16 : 0), y + 43, right - tx - (loud ? 16 : 0), 28, rgb(kDim));
         }
     }
 
@@ -1118,7 +1164,7 @@ void Screen::buildQueue() {
         const int from = std::max(0, m.queueAt), to = std::min(int(m.queue->size()), from + 150);
         for (int i = from; i < to; ++i) {
             const auto it = byId.find((*m.queue)[i]);
-            Song guest{(*m.queue)[i], m.title, m.artist, L"", m.art, m.duration};   // from the search: it isn't in the library
+            Song guest{(*m.queue)[i], m.title, m.artist, L"", m.art, L"", m.duration};   // from the search: it isn't in the library
             if (it == byId.end() && i != m.queueAt) continue;
             if (i == from && m.queueAt >= 0) rows.push_back(head(L"Now playing"));
             if (i == from + (m.queueAt >= 0 ? 1 : 0)) rows.push_back(head(m.queueScoped ? L"Next from your pick" : m.shuffle ? L"Next, shuffled" : L"Next"));
@@ -1201,7 +1247,7 @@ void Screen::setModel(Model model) {
         if (other || !canSeek(model) || (sent && ((model.stamp > sent && std::abs(placeOf(model) - view.scrub) < 3) || GetTickCount64() - sent > 1500)))
             view.scrub = -1;
     }
-    const bool library = view.library.empty() || model.songs != old.songs || model.folderSet != old.folderSet || model.scanning != old.scanning;
+    const bool library = view.library.empty() || model.songs != old.songs || model.folderSet != old.folderSet || model.scanning != old.scanning || model.savedLinks.size() != old.savedLinks.size();
     const bool found = old.searching && !model.searching && model.hits && !model.hits->empty();
     const bool queue = !view.queue.rows || model.online || old.online || model.title != old.title || library || model.queue != old.queue || model.queueAt != old.queueAt || model.local != old.local ||
         model.shuffle != old.shuffle || model.queueScoped != old.queueScoped;
@@ -1427,8 +1473,25 @@ bool Screen::key(Key k, bool repeating, Action& action, bool pad) {
         case Kind::Download: action.act = Act::Download; action.id = r.id; break;
         case Kind::Artists: v.library.push_back({L"Artists", groupRows(m, false), 0, nextKey++}); break;
         case Kind::Albums: v.library.push_back({L"Albums", groupRows(m, true), 0, nextKey++}); break;
+        case Kind::Playlists: v.library.push_back({L"Playlists", playlistRows(m), 0, nextKey++}); break;
         case Kind::Artist: case Kind::Album:
             v.library.push_back({r.title, songsOf(m, *r.songs, r.kind == Kind::Album), 0, nextKey++});
+            break;
+        case Kind::SavedLink:
+            if (r.what == Hit::What::Playlist) { action.act = Act::OpenPage; action.exe = r.video; }
+            else { action.act = Act::PlayDirect; action.exe = r.video; }
+            break;
+        case Kind::Playlist:
+            if (r.links) {
+                std::vector<Row> links;
+                for (const auto& saved : *r.links) {
+                    Row link = plain(Kind::SavedLink, L"YouTube video", L"Stream from YouTube");
+                    link.video = saved.url;
+                    link.what = Hit::What::Song;
+                    links.push_back(std::move(link));
+                }
+                v.library.push_back({r.title, share(std::move(links)), 0, nextKey++});
+            } else v.library.push_back({r.title, songsOf(m, *r.songs, false), 0, nextKey++});
             break;
         case Kind::Local: action.act = Act::UseLocal; break;
         case Kind::Any: action.act = Act::UseAny; break;

@@ -22,7 +22,7 @@ constexpr int kTabs = 5;
 
 struct Song {
     int id = -1;
-    std::wstring title, artist, album, cover;
+    std::wstring title, artist, album, cover, folder;
     double seconds = 0;
 };
 using Songs = std::shared_ptr<const std::vector<Song>>;
@@ -31,6 +31,7 @@ struct App {
     std::wstring exe, label, path;
     bool active = false;          // making sound right now
 };
+struct Link { std::wstring url; bool playlist = false; };
 
 // What YouTube has: a song, or the page of an album, an artist or a playlist.
 struct Hit {
@@ -53,6 +54,7 @@ struct Download {
     std::wstring title, note;     // note: what went wrong, or how a playlist went
     std::wstring part;            // of a playlist: "3 of 25"
     State state = State::Waiting;
+    bool ready = false;           // a playlist import that waits for the player to start it
     int percent = -1;
 };
 
@@ -105,6 +107,7 @@ struct Model {
     bool onlineLyrics = false;
     std::vector<App> apps;
     std::vector<Download> downloads;   // newest first
+    std::vector<Link> savedLinks;
     int playlistLimit = 2000;
     std::wstring notice;          // about the last paste
     std::shared_ptr<const std::vector<Hit>> hits;   // what the last search found
@@ -118,7 +121,7 @@ struct Model {
     std::wstring app;             // the app picked by hand ("" when following)
 };
 
-enum class Act { None, Toggle, Next, Previous, Quieter, Louder, Mute, Shuffle, Repeat, Boombox, OnPhone, OnBoombox, PlaySong, PlayQueued, UseLocal, UseAny, UseApp, Paste, Download, Set, Browse, UseFolder, PastePath, Seek, PasteList, Search, PlayHit, SaveHit, PasteText, OpenPage, PlayPage, SavePage, ForgetPast };
+enum class Act { None, Toggle, Next, Previous, Quieter, Louder, Mute, Shuffle, Repeat, Boombox, OnPhone, OnBoombox, PlaySong, PlayQueued, UseLocal, UseAny, UseApp, Paste, Download, Set, Browse, UseFolder, PastePath, Seek, PasteList, Search, PlayHit, PlayDirect, SaveHit, PasteText, OpenPage, PlayPage, SavePage, ForgetPast };
 struct Action {
     Act act = Act::None;
     int id = -1;                  // Search: kKinds; PlaySong: the song, or -1 for the first of the scope; PlayQueued: the song; Download: which
@@ -129,7 +132,7 @@ struct Action {
     int dir = 0;                  // Set: -1 or 1 a step down or up, 0 the next one round
 };
 
-enum class Kind { Header, Note, ShuffleAll, Artists, Albums, Artist, Album, PlayAll, Song, Local, Any, App, Downloads, Paste, Download, Settings, Page, Setting, Folder, FolderUp, UseFolder, PastePath, PickFolder, PasteList, Search, SearchBox, PhoneKeys, Hit, PlayPage, SavePage, Past, ForgetPast };
+enum class Kind { Header, Note, ShuffleAll, Artists, Albums, Playlists, Artist, Album, Playlist, SavedLink, PlayAll, Song, Local, Any, App, Downloads, Paste, Download, Settings, Page, Setting, Folder, FolderUp, UseFolder, PastePath, PickFolder, PasteList, Search, SearchBox, PhoneKeys, Hit, PlayPage, SavePage, Past, ForgetPast };
 struct Row {
     Kind kind = Kind::Song;
     int id = -1;
@@ -137,6 +140,7 @@ struct Row {
     Hit::What what = Hit::What::Song;
     bool on = false;              // chosen, or making sound
     std::shared_ptr<const std::vector<int>> songs;   // an artist's or album's
+    std::shared_ptr<const std::vector<Link>> links;   // a saved online playlist
     bool selectable() const { return kind != Kind::Header && kind != Kind::Note; }
 };
 using Rows = std::shared_ptr<const std::vector<Row>>;

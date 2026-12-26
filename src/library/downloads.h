@@ -18,6 +18,7 @@ struct Item {
     State state = State::Waiting;
     int percent = -1;            // -1: not known yet
     bool playlist = false;       // all of it
+    bool startOnPress = false;   // playlist imports wait in Downloads until chosen
     int at = 0, of = 0;          // which of its songs is downloading
     std::wstring list;           // its name
 };
@@ -122,6 +123,7 @@ inline bool add(const std::wstring& url, bool whole = false) {
     item.id = nextId++;
     item.url = url;
     item.playlist = whole;
+    item.startOnPress = whole;
     items.insert(items.begin(), item);
     for (size_t i = items.size(); i-- > 0 && items.size() > 40;)   // the oldest finished ones go
         if (items[i].state == State::Done || items[i].state == State::Failed) items.erase(items.begin() + i);
@@ -157,6 +159,7 @@ inline void restore(const std::string& text) {
 inline void press(int id) {
     Item* i = find(id);
     if (!i || i->state == State::Done) return;
+    if (i->state == State::Waiting && i->startOnPress) { i->startOnPress = false; return; }
     if (i->state == State::Failed) { i->state = State::Waiting; i->note.clear(); i->percent = -1; i->at = i->of = 0; return; }
     if (i->state == State::Running) { online_import::cancel(); running = 0; }
     items.erase(items.begin() + (i - items.data()));
@@ -227,7 +230,7 @@ inline void tick(const std::wstring& folder, int playlistLimit) {
     if (online_import::process) return;                  // the mod menu's own import goes first
     for (size_t n = items.size(); n-- > 0;) {
         auto& i = items[n];
-        if (i.state != State::Waiting) continue;
+        if (i.state != State::Waiting || i.startOnPress) continue;
         if (folder.empty()) { i.state = State::Failed; i.note = L"Pick a music folder first."; continue; }
         online_import::start(i.url, folder, i.playlist ? playlistLimit : 0);
         if (!online_import::process) { i.state = State::Failed; i.note = words(online_import::status()); continue; }
